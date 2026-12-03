@@ -5,3 +5,6 @@
 /plugins
 /problems_data
 bun.lock
+/lib/judge/sandbox/dwoj-sandbox
+/lib/judge/sandbox/*.o
+/dist

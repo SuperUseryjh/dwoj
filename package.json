@@ -8,6 +8,7 @@
     "start:insp": "bun scripts/insp.ts",
     "dev": "bun --watch app.ts",
     "build": "tsc",
+    "build:sandbox": "sh lib/judge/sandbox/build.sh",
     "test": "bun test",
     "test:watch": "bun test --watch"
   },

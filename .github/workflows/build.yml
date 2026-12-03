@@ -29,6 +29,18 @@ jobs:
       - name: TypeScript check
         run: bun run tsc --noEmit
 
+      - name: Build assembly sandbox
+        run: |
+          sudo apt-get update && sudo apt-get install -y nasm
+          bun run build:sandbox
+
+      - name: Sandbox smoke test
+        run: |
+          printf 'import sys\nprint(sys.stdin.read().strip())\n' > /tmp/smoke_solution.py
+          echo 'dwoj-sandbox-ok' | ./lib/judge/sandbox/dwoj-sandbox \
+            5 256 8 py /tmp/smoke_solution.py /usr/bin/python3 -I -S /work/main.py \
+            | grep -qx 'dwoj-sandbox-ok'
+
       - name: Run tests
         run: bun test
 
@@ -72,11 +84,18 @@ jobs:
         run: |
           bun build --compile --target=${{ matrix.target }} --outfile=./dist/dwoj-server${{ matrix.suffix }} ./app.ts
 
+      - name: Build assembly sandbox (Linux x64)
+        if: matrix.target == 'bun-linux-x64'
+        run: |
+          sudo apt-get update && sudo apt-get install -y nasm
+          bun run build:sandbox
+
       - name: Package assets (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p ./dwoj-release
           cp ./dist/dwoj-server ./dwoj-release/
+          if [ -f ./lib/judge/sandbox/dwoj-sandbox ]; then cp ./lib/judge/sandbox/dwoj-sandbox ./dwoj-release/; fi
           cp -r ./views ./dwoj-release/
           [ -d ./public ] && cp -r ./public ./dwoj-release/
           cp ./package.json ./dwoj-release/

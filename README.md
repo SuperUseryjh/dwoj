@@ -144,9 +144,70 @@ Ctrl+C 会同时停止监控面板与主进程。
 - 测试点位于 `problems_data/<题目ID>/`，需 `1.in / 1.out` 成对出现；缺 `.out` 判 `Data Error`。
 - 单飞 FIFO 队列，并发恒为 1，积压上限 50（超出提示稍后提交）。
 - 单点时限 2 s，整场上限 10 s；输出超过 1 MB 判 `OLE`；进程组整体回收。
-- Linux 下通过 `ulimit -v 262144 -t 5 -f 8192` 限制进程资源。
 - 服务重启时自动恢复 `Pending` / 遗留 `Running` 的提交。
 - 测试数据 zip 上限 20 MB，超过返回 413。
+
+### 5.1 汇编沙箱（Linux）
+
+评测执行器 `lib/judge/sandbox/sandbox.asm` 是一份**纯 x86-64 汇编**（NASM + 直接 syscall，
+静态 ELF 仅几 KB，无 libc / 无运行时依赖）的迷你容器运行时，思路与 docker 一致：
+
+| 层 | 实现 |
+|---|---|
+| 用户隔离 | `unshare(CLONE_NEWUSER)` 后写 `uid_map/gid_map`，非 root 也能用（服务以 `dwoj` 用户运行即可） |
+| 进程/网络隔离 | `CLONE_NEWPID`、`CLONE_NEWNET`、`CLONE_NEWUTS`、`CLONE_NEWIPC`；新 PID 命名空间内程序即 1 号进程 |
+| 文件系统 | `unshare(CLONE_NEWNS)` + `pivot_root`：宿主顶层目录（`/usr /bin /lib /etc` 等）逐个只读 bind 到同名路径，`/proc` 为新 procfs，`/tmp`、`/work` 为私有 tmpfs，被测代码拷入 `/work/main.<ext>` |
+| 资源限制 | cgroup v2（`memory.max`/`pids.max`/`cpu.max`，尽力而为）+ `setrlimit`（CPU/AS/FSIZE/NOFILE/NPROC/CORE/STACK） |
+| 系统调用 | seccomp-bpf：`socket()` 只放行 `AF_UNIX`，**所有网络请求直接丢弃**；禁止 ptrace/mount/pivot_root/unshare/setns/bpf/io_uring 等逃逸面；非 x86-64 直接 `KILL_PROCESS` |
+| 回收 | 沙箱进程收到 SIGKILL 或父进程消失（`PR_SET_PDEATHSIG`）→ 命名空间 1 号被杀 → 内核连坐整个沙箱 |
+
+构建（需要 `nasm` 与 `binutils`）：
+
+```bash
+npm run build:sandbox      # 等价于 sh lib/judge/sandbox/build.sh
+# 产物: lib/judge/sandbox/dwoj-sandbox
+```
+
+调用形式：
+
+```bash
+dwoj-sandbox <cpu秒> <内存MB> <文件MB> <扩展名> <宿主代码路径> <解释器> [解释器参数...]
+```
+
+`lib/judge/runner.ts` 在 **Linux 且沙箱二进制存在、解释器路径可被沙箱映射** 时自动启用；
+否则（Windows / macOS / 未构建）无缝回退到 `ulimit -v` 方案，行为与旧版一致。
+
+#### 部署要求（Ubuntu 24.04+ 必读）
+
+Ubuntu 24.04 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，非 root 进程**能创建**
+用户命名空间但**写 `uid_map` 会被拒绝**（`unshare -U -r` 同样失败）。实测表现为：
+
+```
+dwoj-sandbox: 无法写入 uid_map/gid_map（Ubuntu 24.04+ 默认禁止非特权用户命名空间）...
+```
+
+两种解法，任选其一：
+
+```bash
+# A. 以 root 运行 judge 进程（沙箱内部仍会 pivot_root + 丢弃权限，推荐 OJ 场景）
+#    把 dwoj.service 的 User/Group 改为 root
+
+# B. 放开非特权用户命名空间（影响整机策略，请自行评估）
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-dwoj.conf
+sudo sysctl --system
+```
+
+若 judge 以 root 运行，沙箱会跳过用户命名空间，直接用真实 root 完成 mount/pivot_root，
+最后 exec 前只保留 seccomp + rlimit + 命名空间隔离。
+
+相关环境变量：
+
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `DWOJ_SANDBOX_BIN` | 沙箱二进制路径 | 自动探测 `lib/judge/sandbox/dwoj-sandbox`、`$PWD/lib/judge/sandbox/dwoj-sandbox`、与主程序同级的 `dwoj-sandbox` |
+| `DWOJ_JUDGE_MEM_MB` | 沙箱内存上限（同时写入 rlimit 与 cgroup） | `256` |
+
+发布包里（`dwoj-bun-linux-x64`）会附带 `dwoj-sandbox`，解包后与主程序放在同一目录即可自动启用。
 
 ---
 
@@ -191,7 +252,10 @@ dwoj/
 │   ├── judge/
 │   │   ├── queue.ts       # 单飞判题队列
 │   │   ├── runner.ts      # 判题执行器
-│   │   └── compare.ts     # 输出比对
+│   │   ├── compare.ts     # 输出比对
+│   │   └── sandbox/
+│   │       ├── sandbox.asm # 汇编沙箱（namespace/pivot_root/seccomp/cgroup）
+│   │       └── build.sh    # nasm + ld 构建脚本
 │   └── builtin_plugins/
 │       └── db-monitor.ts  # 可选：数据库慢查询监控
 ├── middleware/            # 全局中间件 / 权限

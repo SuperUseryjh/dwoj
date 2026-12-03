@@ -13,6 +13,41 @@ const OUTPUT_LIMIT_BYTES = 1024 * 1024;
 const ERROR_LIMIT_BYTES = 2 * 1024;
 const MAX_CASE_RESULTS = 500;
 
+/** 汇编沙箱（lib/judge/sandbox/sandbox.asm 构建产物）；按下列顺序探测，可用 DWOJ_SANDBOX_BIN 覆盖 */
+const SANDBOX_CANDIDATES: string[] = [
+    process.env.DWOJ_SANDBOX_BIN,
+    path.join(__dirname, 'sandbox', 'dwoj-sandbox'),
+    path.join(process.cwd(), 'lib', 'judge', 'sandbox', 'dwoj-sandbox'),
+    path.join(path.dirname(process.execPath), 'dwoj-sandbox'),
+].filter((candidate): candidate is string => Boolean(candidate));
+
+let sandboxBinCache: string | null | undefined;
+/** 返回可执行的沙箱路径；非 Linux 或未构建时返回 null */
+function getSandboxBin(): string | null {
+    if (sandboxBinCache !== undefined) return sandboxBinCache;
+    sandboxBinCache = null;
+    if (process.platform === 'linux') {
+        for (const candidate of SANDBOX_CANDIDATES) {
+            try {
+                fs.accessSync(candidate, fs.constants.X_OK);
+                sandboxBinCache = candidate;
+                break;
+            } catch { /* 试下一个 */ }
+        }
+    }
+    return sandboxBinCache;
+}
+
+/** 沙箱内的 CPU 秒数 / 单文件上限；rlimit 只是兜底，墙钟超时仍由本进程控制 */
+const SANDBOX_CPU_SEC = 5;
+const SANDBOX_FSIZE_MB = 8;
+const SANDBOX_MEM_MB = Math.max(32, parseInt(process.env.DWOJ_JUDGE_MEM_MB || '256', 10) || 256);
+/** 沙箱把宿主 / 只读挂到 /host，并把下列顶层目录做成符号链接 */
+const SANDBOX_TOPLEVEL = new Set([
+    'bin', 'sbin', 'lib', 'lib32', 'lib64', 'libx32', 'usr', 'etc', 'var',
+    'opt', 'home', 'root', 'run', 'srv', 'mnt', 'media', 'boot',
+]);
+
 type CaseStatus = 'AC' | 'WA' | 'RE' | 'TLE' | 'OLE' | 'Data Error';
 
 interface CaseResult {
@@ -77,6 +112,28 @@ function resolveRuntime(language: string): { command: string; args: string[] } {
     return { command: process.execPath, args: ['--smol'] };
 }
 
+/** 把解释器解析成宿主绝对路径（跟随符号链接），找不到返回 null */
+function resolveInterpreter(command: string): string | null {
+    const candidates = command.startsWith('/')
+        ? [command]
+        : (process.env.PATH || '/usr/local/bin:/usr/bin:/bin')
+            .split(':').filter(Boolean).map(dir => path.join(dir, command));
+    for (const candidate of candidates) {
+        try {
+            fs.accessSync(candidate, fs.constants.X_OK);
+            return fs.realpathSync(candidate);
+        } catch { /* 试下一个 */ }
+    }
+    return null;
+}
+
+/** 沙箱二进制与解释器路径都可用时才走沙箱 */
+function sandboxUsable(interpreter: string): boolean {
+    if (!getSandboxBin()) return false;
+    const top = interpreter.split('/')[1];
+    return SANDBOX_TOPLEVEL.has(top);
+}
+
 function killTree(child: ChildProcess): void {
     if (!child.pid) return;
     try {
@@ -95,13 +152,29 @@ function executeCase(language: string, codePath: string, inputPath: string): Pro
     return new Promise(resolve => {
         const startedAt = Date.now();
         const { command, args } = resolveRuntime(language);
+        const ext = language === 'python' ? 'py' : 'js';
 
         let child: ChildProcess;
         try {
-            if (process.platform === 'win32') {
+            const interpreter = resolveInterpreter(command);
+            const sandboxBin = getSandboxBin();
+            if (interpreter && sandboxBin && sandboxUsable(interpreter)) {
+                // 汇编沙箱：namespaces + pivot_root + seccomp + cgroup + rlimit
+                // detached 建立独立进程组，外部按组 kill 可连同命名空间初始化进程一起回收
+                child = spawn(sandboxBin, [
+                    String(SANDBOX_CPU_SEC),
+                    String(SANDBOX_MEM_MB),
+                    String(SANDBOX_FSIZE_MB),
+                    ext,
+                    codePath,
+                    interpreter,
+                    ...args,
+                    `/work/main.${ext}`,
+                ], { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+            } else if (process.platform === 'win32') {
                 child = spawn(command, [...args, codePath], { stdio: ['pipe', 'pipe', 'pipe'] });
             } else {
-                // ulimit：虚拟内存 256 MB、CPU 5 s、单文件 8 MB；detached 建立独立进程组便于整组回收
+                // 回退：ulimit（虚拟内存 256 MB、CPU 5 s、单文件 8 MB），detached 便于整组回收
                 const script = `ulimit -v 262144 -t 5 -f 8192 2>/dev/null; exec ${command} ${args.map(quoteShell).join(' ')} ${quoteShell(codePath)}`;
                 child = spawn('sh', ['-c', script], { detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
             }
